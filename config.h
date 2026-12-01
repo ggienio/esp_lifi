@@ -1,6 +1,16 @@
-#ifndef CONFIG_H
-#define CONFIG_H
+#pragma once
+#include <stdint.h>
 
-constexpr int BAUD_RATE = 15000;
+// Baud rates
+#define PC_BAUD_RATE        4000
+#define OPTICAL_BAUD_RATE   4000
 
-#endif
+// 0 = output bytes immediately as packets arrive (use for low-baud / file tests)
+// 8000 = pace output at 8 kHz (use later for real-time audio / DAC)
+#define OUTPUT_SAMPLE_RATE  0
+
+#define OPTICAL_TX_PIN      4
+#define OPTICAL_RX_PIN      5
+
+#define PAYLOAD_SIZE        64
+#define DUMMY_BYTE          0x55  // 01010101 square wave (50% duty cycle)

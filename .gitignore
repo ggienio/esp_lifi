@@ -45,3 +45,6 @@ Thumbs.db
 
 # ESP32 specific
 sdkconfig.old
+
+# Artifacts
+audio/*_rx.wav

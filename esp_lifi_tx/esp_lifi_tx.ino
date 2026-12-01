@@ -1,28 +1,28 @@
+#include <Arduino.h>
 #include "../config.h"
+#include "../protocol.h"
+#include "../phy.h"
 
-constexpr int SERIAL1_TX_PIN = 4;
-constexpr int SERIAL1_RX_PIN = 5;
+Packet pkt = { {0xAA, 0x55}, PKT_DUMMY, 0, {0}, 0 };
+uint8_t seq = 0;
 
 void setup() {
-  // Initialize USB communication to PC
-  Serial.begin(BAUD_RATE);
-  
-  // Initialize VLC Optical Link
-  Serial1.begin(BAUD_RATE, SERIAL_8N1, SERIAL1_RX_PIN, SERIAL1_TX_PIN);
-
-  while (!Serial)
-  {
-    delay(10);
-  }
-  
-  Serial.println("--- VLC Transmitter Ready ---");
-  Serial.println("Type data below and press Enter to transmit...");
+    Serial.setRxBufferSize(4096);
+    Serial.begin(PC_BAUD_RATE);
+    phy_init();
 }
 
 void loop() {
-  // Forward bytes from PC Serial Monitor -> VLC Optical Link
-  while (Serial.available() > 0) {
-    char byte = Serial.read();
-    Serial1.write(byte); // Sendover optical LED pin
-  }
+    if (Serial.available() >= PAYLOAD_SIZE) {
+        pkt.type = PKT_DATA;
+        pkt.seq  = seq++;
+        Serial.readBytes(pkt.payload, PAYLOAD_SIZE);
+    } else {
+        pkt.type = PKT_DUMMY;
+        pkt.seq  = PKT_DUMMY;
+        memset(pkt.payload, DUMMY_BYTE, PAYLOAD_SIZE);
+    }
+
+    pkt.crc = calc_crc(pkt);
+    phy_write((uint8_t*)&pkt, sizeof(Packet));
 }

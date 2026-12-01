@@ -1,28 +1,78 @@
+#include <Arduino.h>
 #include "../config.h"
+#include "../protocol.h"
+#include "../phy.h"
 
-constexpr int SERIAL1_TX_PIN = 4;
-constexpr int SERIAL1_RX_PIN = 5;
+QueueHandle_t rx_queue;
+
+// Core 0: Optical framing
+void rx_task(void* arg) {
+    Packet pkt;
+    uint8_t* body = ((uint8_t*)&pkt) + 2;
+    const size_t body_len = sizeof(Packet) - 2;
+
+    uint8_t prev = 0, curr = 0;
+    size_t idx = 0;
+    bool synced = false;
+
+    while (true) {
+        if (!phy_read_byte(&curr)) {
+            vTaskDelay(1);
+            continue;
+        }
+
+        if (!synced) {
+            if (prev == 0xAA && curr == 0x55) {
+                synced = true;
+                idx = 0;
+            }
+            prev = curr;
+            continue;
+        }
+
+        body[idx++] = curr;
+        if (idx < body_len) continue;
+
+        synced = false;
+        prev = 0;
+
+        if (/* calc_crc(pkt) == pkt.crc && */ pkt.type == PKT_DATA) {
+            xQueueSend(rx_queue, pkt.payload, 0);
+        }
+    }
+}
+
+// Core 1: PC / DAC output interface
+void out_task(void* arg) {
+    uint8_t chunk[PAYLOAD_SIZE];
+
+    while (true) {
+        if (xQueueReceive(rx_queue, chunk, portMAX_DELAY) != pdTRUE) continue;
+
+        #if OUTPUT_SAMPLE_RATE == 0
+            Serial.write(chunk, PAYLOAD_SIZE);
+        #else
+            const uint32_t us_per_sample = 1000000UL / OUTPUT_SAMPLE_RATE;
+            for (size_t i = 0; i < PAYLOAD_SIZE; i++) {
+                uint32_t t0 = micros();
+                Serial.write(chunk[i]); // Replace with dacWrite(DAC_PIN, chunk[i]) later
+                while ((uint32_t)(micros() - t0) < us_per_sample) {}
+            }
+        #endif
+    }
+}
 
 void setup() {
-  // Initialize USB communication to PC
-  Serial.begin(BAUD_RATE);
-  
-  // Initialize VLC Optical Link
-  Serial1.begin(BAUD_RATE, SERIAL_8N1, SERIAL1_RX_PIN, SERIAL1_TX_PIN);
+    Serial.setTxBufferSize(4096);
+    Serial.begin(PC_BAUD_RATE);
+    phy_init();
 
-  while (!Serial)
-  {
-    delay(10);
-  }
+    rx_queue = xQueueCreate(32, PAYLOAD_SIZE); // 32 * 64B = 2 KB buffer
 
-  Serial.println("--- VLC Receiver Ready ---");
-  Serial.println("Awaiting incoming optical data...");
+    xTaskCreatePinnedToCore(rx_task,  "opt_rx", 4096, NULL, 2, NULL, 0);
+    xTaskCreatePinnedToCore(out_task, "pc_out", 4096, NULL, 1, NULL, 1);
 }
 
 void loop() {
-  // Forward bytes from VLC Optical Link -> PC Serial Monitor
-  while (Serial1.available() > 0) {
-    char byte = Serial1.read();
-    Serial.write(byte); // Output to PC Serial Monitor
-  }
+    vTaskDelete(NULL);
 }
