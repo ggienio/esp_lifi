@@ -42,7 +42,7 @@ for i in range(0, total, 64):
 
 print(f"TX finished in {time.perf_counter() - t0:.3f}s. Flushing and draining...")
 ser.flush()
-time.sleep(10)   # Wait for TX ESP32 Serial1 buffer to finish draining at 9600 baud
+time.sleep(20)   # Wait for TX ESP32 Serial1 buffer to finish draining
 ser.dtr = False   # Prevent DTR/RTS reset pulse when closing COM port
 ser.rts = False
 ser.close()

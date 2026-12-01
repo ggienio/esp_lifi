@@ -1,15 +1,18 @@
-import argparse, time, serial
+import argparse, os, time, serial
 
 DEFAULT_BAUD_RATE = 4000
 
 parser = argparse.ArgumentParser(description="Receive binary data over serial and compute BER.")
 parser.add_argument("port", help="Serial COM port (e.g. COM4)")
-parser.add_argument("out_path", help="Path to write received bytes")
 parser.add_argument("ref_path", help="Path to original transmitted file for BER comparison")
+parser.add_argument("-s", "--suffix", default="_rx", help="Suffix appended to input filename stem for output (default: _rx)")
 parser.add_argument("-b", "--baud", type=int, default=DEFAULT_BAUD_RATE, help=f"Serial baud rate (default: {DEFAULT_BAUD_RATE})")
 args = parser.parse_args()
 
-port, out_path, ref_path, baud_rate = args.port, args.out_path, args.ref_path, args.baud
+port, ref_path, baud_rate = args.port, args.ref_path, args.baud
+stem, ext = os.path.splitext(ref_path)
+out_path = f"{stem}{args.suffix}{ext}"
+
 tx_data = open(ref_path, "rb").read()
 orig_len = len(tx_data)
 rem = orig_len % 64
@@ -55,5 +58,5 @@ total_bits = n * 8
 ber = bit_errors / total_bits if total_bits else 1.0
 
 print(f"Received {len(rx_data)} / {expected_len} bytes -> {out_path}")
-print(f"Reception Time: {elapsed:.3f}s ({rx_rate:.1f} B/s)")
+print(f"Reception Time: {elapsed:.3f}s ({rx_rate:.1f} B/s | {rx_rate * 8:.1f} bps)")
 print(f"Bit Errors: {bit_errors} / {total_bits} | BER: {ber * 100:.6f}%")

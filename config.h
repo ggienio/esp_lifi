@@ -2,8 +2,8 @@
 #include <stdint.h>
 
 // Baud rates
-#define PC_BAUD_RATE        4000
-#define OPTICAL_BAUD_RATE   4000
+#define PC_BAUD_RATE        8000
+#define OPTICAL_BAUD_RATE   8000
 
 // 0 = output bytes immediately as packets arrive (use for low-baud / file tests)
 // 8000 = pace output at 8 kHz (use later for real-time audio / DAC)

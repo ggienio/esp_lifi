@@ -47,4 +47,4 @@ Thumbs.db
 sdkconfig.old
 
 # Artifacts
-audio/*_rx.wav
+audio/*_rx*.wav
