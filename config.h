@@ -2,7 +2,7 @@
 #include <stdint.h>
 
 // Baud rates
-#define PC_BAUD_RATE        8000
+#define PC_BAUD_RATE        115200 // On ESP32S3 connected through USB, this parameter is ignored
 #define OPTICAL_BAUD_RATE   8000
 
 // 0 = output bytes immediately as packets arrive (use for low-baud / file tests)
