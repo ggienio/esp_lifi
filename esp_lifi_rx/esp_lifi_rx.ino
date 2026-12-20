@@ -45,6 +45,10 @@ void rx_task(void* arg) {
 // Core 1: PC / DAC output interface
 void out_task(void* arg) {
     uint8_t chunk[PAYLOAD_SIZE];
+#if OUTPUT_SAMPLE_RATE != 0
+    const uint32_t us_per_sample = 1000000UL / OUTPUT_SAMPLE_RATE;
+    uint32_t next_sample_time = 0;
+#endif
 
     while (true) {
         if (xQueueReceive(rx_queue, chunk, portMAX_DELAY) != pdTRUE) continue;
@@ -52,11 +56,14 @@ void out_task(void* arg) {
         #if OUTPUT_SAMPLE_RATE == 0
             Serial.write(chunk, PAYLOAD_SIZE);
         #else
-            const uint32_t us_per_sample = 1000000UL / OUTPUT_SAMPLE_RATE;
+            uint32_t now = micros();
+            if (next_sample_time == 0 || (int32_t)(now - next_sample_time) > 10000) {
+                next_sample_time = now;
+            }
             for (size_t i = 0; i < PAYLOAD_SIZE; i++) {
-                uint32_t t0 = micros();
+                while ((int32_t)(micros() - next_sample_time) < 0) {}
                 Serial.write(chunk[i]); // Replace with dacWrite(DAC_PIN, chunk[i]) later
-                while ((uint32_t)(micros() - t0) < us_per_sample) {}
+                next_sample_time += us_per_sample;
             }
         #endif
     }
