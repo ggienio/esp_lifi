@@ -60,3 +60,4 @@ ber = bit_errors / total_bits if total_bits else 1.0
 print(f"Received {len(rx_data)} / {expected_len} bytes -> {out_path}")
 print(f"Reception Time: {elapsed:.3f}s ({rx_rate:.1f} B/s | {rx_rate * 8:.1f} bps)")
 print(f"Bit Errors: {bit_errors} / {total_bits} | BER: {ber * 100:.6f}%")
+print(f"Excel copyable:\t{rx_rate:.1f}\t{elapsed:.3f}\t{len(rx_data)}\t{ber:.6f}")
