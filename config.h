@@ -11,6 +11,7 @@
 
 #define OPTICAL_TX_PIN      4
 #define OPTICAL_RX_PIN      5
+#define ENABLE_RX_INVERSION true
 
 #define PAYLOAD_SIZE        64
 #define DUMMY_BYTE          0x55  // 01010101 square wave (50% duty cycle)
