@@ -137,8 +137,28 @@ def print_benchmarks(
     padded_tx: bytes,
     elapsed: float,
     out_path: str | None = None,
+    seq_stats: dict | None = None,
 ) -> None:
     expected_len = len(padded_tx)
+    dest = f" -> {out_path}" if out_path else ""
+
+    if seq_stats is not None:
+        received_pkts = seq_stats["received_pkts"]
+        expected_pkts = expected_len // PACKET_SIZE
+        lost_pkts = max(0, expected_pkts - received_pkts)
+        per = lost_pkts / expected_pkts if expected_pkts else 1.0
+        bit_errors = seq_stats["bit_errors"]
+        total_bits = seq_stats["total_bits"]
+        ber = bit_errors / total_bits if total_bits else 1.0
+        rx_bytes = received_pkts * PACKET_SIZE
+        rx_rate = (rx_bytes / elapsed) if elapsed > 0 else 0.0
+
+        print(f"Received {received_pkts} / {expected_pkts} packets (lost {lost_pkts} | PER: {per * 100:.4f}%){dest}")
+        print(f"Reception Time: {elapsed:.3f}s ({rx_rate:.1f} B/s | {rx_rate * 8:.1f} bps)")
+        print(f"True Payload Bit Errors: {bit_errors} / {total_bits} | BER: {ber * 100:.6f}%")
+        print(f"Excel copyable:\t{rx_rate:.1f}\t{elapsed:.3f}\t{rx_bytes}\t{ber:.6f}\t{per:.6f}")
+        return
+
     rx_rate = (len(rx_data) / elapsed) if elapsed > 0 else 0.0
 
     n = min(expected_len, len(rx_data))
@@ -146,7 +166,6 @@ def print_benchmarks(
     total_bits = n * 8
     ber = bit_errors / total_bits if total_bits else 1.0
 
-    dest = f" -> {out_path}" if out_path else ""
     print(f"Received {len(rx_data)} / {expected_len} bytes{dest}")
     print(f"Reception Time: {elapsed:.3f}s ({rx_rate:.1f} B/s | {rx_rate * 8:.1f} bps)")
     print(f"Bit Errors: {bit_errors} / {total_bits} | BER: {ber * 100:.6f}%")
@@ -194,6 +213,94 @@ def receive_stream(
     return rx_data, elapsed
 
 
+def receive_stream_seq(
+    port: str,
+    baud_rate: int,
+    padded_tx: bytes,
+    pad_byte: bytes,
+    player: AudioPlayer | None = None,
+) -> tuple[bytearray, float, dict]:
+    ser = serial.Serial(port, baud_rate, timeout=SERIAL_TIMEOUT_S)
+    ser.reset_input_buffer()
+    print(f"Listening on {port} at {baud_rate} baud (--seq mode, waiting for data)...")
+
+    frame_size = PACKET_SIZE + 1
+    expected_len = len(padded_tx)
+    raw_buf = bytearray()
+    rx_data = bytearray()
+    expected_seq = 0
+    pkt_idx = 0
+    received_pkts = 0
+    bit_errors = 0
+    total_bits = 0
+    t_start = None
+    t_end = None
+    last_log = 0.0
+
+    try:
+        while True:
+            chunk = ser.read(ser.in_waiting or 1)
+            if chunk:
+                now = time.perf_counter()
+                if t_start is None:
+                    t_start = now
+                    last_log = now
+                    print("Receiving data...")
+                t_end = now
+                raw_buf.extend(chunk)
+
+                while len(raw_buf) >= frame_size:
+                    frame = bytes(raw_buf[:frame_size])
+                    del raw_buf[:frame_size]
+                    seq = frame[0]
+                    payload = frame[1:]
+
+                    delta = (seq - expected_seq) & 0xFF
+                    if delta >= 128:
+                        continue  # Skip out-of-order or duplicate frame
+
+                    if delta > 0:
+                        gap = pad_byte * (delta * PACKET_SIZE)
+                        rx_data.extend(gap)
+                        if player is not None:
+                            player.write(gap)
+                        pkt_idx += delta
+
+                    slot_start = pkt_idx * PACKET_SIZE
+                    slot_end = slot_start + PACKET_SIZE
+                    if slot_end <= expected_len:
+                        bit_errors += sum(
+                            (a ^ b).bit_count()
+                            for a, b in zip(padded_tx[slot_start:slot_end], payload)
+                        )
+                        total_bits += PACKET_SIZE * 8
+
+                    received_pkts += 1
+                    rx_data.extend(payload)
+                    if player is not None:
+                        player.write(payload)
+
+                    pkt_idx += 1
+                    expected_seq = (seq + 1) & 0xFF
+
+                if now - last_log >= 1.0:
+                    print(f"RX: {received_pkts}/{expected_len // PACKET_SIZE} pkts ({now - t_start:.1f}s)")
+                    last_log = now
+            elif t_start is not None:
+                print("Reception idle timeout reached; closing port.")
+                break
+    finally:
+        ser.close()
+
+    elapsed = (t_end - t_start) if (t_start is not None and t_end is not None) else 0.0
+    stats = {
+        "received_pkts": received_pkts,
+        "bit_errors": bit_errors,
+        "total_bits": total_bits,
+    }
+    return rx_data, elapsed, stats
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Receive binary data (or raw WAV audio samples) over serial and compute BER."
@@ -229,6 +336,11 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Treat stream as raw headerless WAV audio samples (for BER and WAV saving)",
     )
+    parser.add_argument(
+        "--seq",
+        action="store_true",
+        help="Expect 65-byte [seq][64B payload] frames (matches PC_SEND_SEQ true)",
+    )
     return parser.parse_args()
 
 
@@ -251,17 +363,25 @@ def main() -> None:
         stem, ext = os.path.splitext(args.ref_path)
         out_path = f"{stem}{args.suffix}{ext}"
 
+    seq_stats = None
     if args.play:
         with AudioPlayer(wav_params.framerate, wav_params.nchannels, wav_params.sampwidth) as player:
-            rx_data, elapsed = receive_stream(args.port, args.baud, len(padded_tx), player=player)
+            if args.seq:
+                rx_data, elapsed, seq_stats = receive_stream_seq(
+                    args.port, args.baud, padded_tx, pad_byte, player=player
+                )
+            else:
+                rx_data, elapsed = receive_stream(args.port, args.baud, len(padded_tx), player=player)
             player.drain()
+    elif args.seq:
+        rx_data, elapsed, seq_stats = receive_stream_seq(args.port, args.baud, padded_tx, pad_byte)
     else:
         rx_data, elapsed = receive_stream(args.port, args.baud, len(padded_tx))
 
     if out_path is not None:
         save_output(out_path, bytes(rx_data[:orig_len]), wav_params)
 
-    print_benchmarks(rx_data, padded_tx, elapsed, out_path=out_path)
+    print_benchmarks(rx_data, padded_tx, elapsed, out_path=out_path, seq_stats=seq_stats)
 
 
 if __name__ == "__main__":
