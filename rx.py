@@ -1,8 +1,10 @@
 import argparse
 import os
+import subprocess
 import threading
 import time
 import wave
+from types import SimpleNamespace
 
 import serial
 
@@ -10,6 +12,25 @@ DEFAULT_BAUD_RATE = 4000
 PACKET_SIZE = 64
 SERIAL_TIMEOUT_S = 3
 PREBUFFER_MS = 50
+AMR_SAMPLE_RATE = 8000
+AMR_CHANNELS = 1
+AMR_SAMPWIDTH = 2
+FFMPEG_AMR_CMD = [
+    "ffmpeg",
+    "-v",
+    "error",
+    "-f",
+    "amr",
+    "-i",
+    "pipe:0",
+    "-f",
+    "s16le",
+    "-ar",
+    str(AMR_SAMPLE_RATE),
+    "-ac",
+    str(AMR_CHANNELS),
+    "pipe:1",
+]
 
 SAMPLE_FORMATS = {
     1: ("uint8", 0x80),
@@ -99,6 +120,78 @@ class AudioPlayer:
         self.close()
 
 
+class AmrDecoder:
+    """Streaming AMR-to-PCM decoder backed by an ffmpeg subprocess."""
+
+    def __init__(self, player: AudioPlayer | None = None, collect: bool = False):
+        self._player = player
+        self._collect = collect
+        self._pcm = bytearray()
+        self._proc: subprocess.Popen | None = None
+        self._thread: threading.Thread | None = None
+        self._stdin_closed = False
+
+    @property
+    def pcm_bytes(self) -> bytes:
+        return bytes(self._pcm)
+
+    def start(self) -> None:
+        self._proc = subprocess.Popen(
+            FFMPEG_AMR_CMD,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            bufsize=0,
+        )
+        self._thread = threading.Thread(target=self._reader, daemon=True)
+        self._thread.start()
+
+    def write(self, data: bytes) -> None:
+        if not data or self._stdin_closed or self._proc is None or self._proc.stdin is None:
+            return
+        try:
+            self._proc.stdin.write(data)
+        except OSError:
+            self._stdin_closed = True
+
+    def _reader(self) -> None:
+        assert self._proc is not None and self._proc.stdout is not None
+        while True:
+            chunk = self._proc.stdout.read(4096)
+            if not chunk:
+                break
+            if self._collect:
+                self._pcm.extend(chunk)
+            if self._player is not None:
+                self._player.write(chunk)
+
+    def close(self) -> None:
+        if self._proc is None:
+            return
+        if not self._stdin_closed and self._proc.stdin is not None:
+            self._stdin_closed = True
+            try:
+                self._proc.stdin.close()
+            except OSError:
+                pass
+        if self._thread is not None:
+            self._thread.join()
+            self._thread = None
+        if self._proc.stdout is not None:
+            try:
+                self._proc.stdout.close()
+            except OSError:
+                pass
+        self._proc.wait()
+        self._proc = None
+
+    def __enter__(self) -> "AmrDecoder":
+        self.start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+
 def load_reference(ref_path: str, audio_mode: bool) -> tuple[bytes, bytes, wave._wave_params | None]:
     """Load reference bytes (or raw WAV samples when audio_mode is enabled) for BER and WAV saving."""
     if not audio_mode:
@@ -177,6 +270,8 @@ def receive_stream(
     baud_rate: int,
     expected_len: int,
     player: AudioPlayer | None = None,
+    decoder: AmrDecoder | None = None,
+    orig_len: int | None = None,
 ) -> tuple[bytearray, float]:
     ser = serial.Serial(port, baud_rate, timeout=SERIAL_TIMEOUT_S)
     ser.reset_input_buffer()
@@ -186,6 +281,7 @@ def receive_stream(
     t_start = None
     t_end = None
     last_log = 0.0
+    payload_limit = orig_len if orig_len is not None else expected_len
 
     try:
         while True:
@@ -197,9 +293,12 @@ def receive_stream(
                     last_log = now
                     print("Receiving data...")
                 t_end = now
+                prev_len = len(rx_data)
                 rx_data.extend(chunk)
                 if player is not None:
                     player.write(chunk)
+                if decoder is not None and prev_len < payload_limit:
+                    decoder.write(chunk[: payload_limit - prev_len])
                 if now - last_log >= 1.0:
                     print(f"RX: {len(rx_data)}/{expected_len} bytes ({now - t_start:.1f}s)")
                     last_log = now
@@ -219,6 +318,8 @@ def receive_stream_seq(
     padded_tx: bytes,
     pad_byte: bytes,
     player: AudioPlayer | None = None,
+    decoder: AmrDecoder | None = None,
+    orig_len: int | None = None,
 ) -> tuple[bytearray, float, dict]:
     ser = serial.Serial(port, baud_rate, timeout=SERIAL_TIMEOUT_S)
     ser.reset_input_buffer()
@@ -226,6 +327,7 @@ def receive_stream_seq(
 
     frame_size = PACKET_SIZE + 1
     expected_len = len(padded_tx)
+    payload_limit = orig_len if orig_len is not None else expected_len
     raw_buf = bytearray()
     rx_data = bytearray()
     expected_seq = 0
@@ -279,6 +381,8 @@ def receive_stream_seq(
                     rx_data.extend(payload)
                     if player is not None:
                         player.write(payload)
+                    if decoder is not None and slot_start < payload_limit:
+                        decoder.write(payload[: payload_limit - slot_start])
 
                     pkt_idx += 1
                     expected_seq = (seq + 1) & 0xFF
@@ -341,18 +445,27 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Expect 65-byte [seq][64B payload] frames (matches PC_SEND_SEQ true)",
     )
+    parser.add_argument(
+        "--decode",
+        choices=["amr"],
+        default=None,
+        help="Decode compressed stream (amr: pipe raw AMR bytes through ffmpeg to 8 kHz 16-bit mono PCM)",
+    )
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
-    audio_mode = args.audio or args.play
+    amr_mode = args.decode == "amr"
+    audio_mode = (args.audio or args.play) and not amr_mode
 
     tx_data, pad_byte, wav_params = load_reference(args.ref_path, audio_mode)
     orig_len = len(tx_data)
     padded_tx = pad_to_packet(tx_data, pad_byte)
 
-    if audio_mode and wav_params is not None:
+    if amr_mode:
+        print(f"AMR decode mode: {orig_len} reference bytes -> {AMR_CHANNELS}ch, {AMR_SAMPWIDTH * 8}-bit, {AMR_SAMPLE_RATE} Hz PCM")
+    elif audio_mode and wav_params is not None:
         print(
             f"Audio mode: {wav_params.nchannels}ch, {wav_params.sampwidth * 8}-bit, "
             f"{wav_params.framerate} Hz ({orig_len} sample bytes)"
@@ -361,10 +474,37 @@ def main() -> None:
     out_path = None
     if args.save:
         stem, ext = os.path.splitext(args.ref_path)
-        out_path = f"{stem}{args.suffix}{ext}"
+        out_ext = ".wav" if amr_mode else ext
+        out_path = f"{stem}{args.suffix}{out_ext}"
 
     seq_stats = None
-    if args.play:
+    decoded_pcm = b""
+    if amr_mode:
+        if args.play:
+            with AudioPlayer(AMR_SAMPLE_RATE, AMR_CHANNELS, AMR_SAMPWIDTH) as player:
+                with AmrDecoder(player=player, collect=args.save) as decoder:
+                    if args.seq:
+                        rx_data, elapsed, seq_stats = receive_stream_seq(
+                            args.port, args.baud, padded_tx, pad_byte, decoder=decoder, orig_len=orig_len
+                        )
+                    else:
+                        rx_data, elapsed = receive_stream(
+                            args.port, args.baud, len(padded_tx), decoder=decoder, orig_len=orig_len
+                        )
+                decoded_pcm = decoder.pcm_bytes
+                player.drain()
+        else:
+            with AmrDecoder(collect=args.save) as decoder:
+                if args.seq:
+                    rx_data, elapsed, seq_stats = receive_stream_seq(
+                        args.port, args.baud, padded_tx, pad_byte, decoder=decoder, orig_len=orig_len
+                    )
+                else:
+                    rx_data, elapsed = receive_stream(
+                        args.port, args.baud, len(padded_tx), decoder=decoder, orig_len=orig_len
+                    )
+            decoded_pcm = decoder.pcm_bytes
+    elif args.play:
         with AudioPlayer(wav_params.framerate, wav_params.nchannels, wav_params.sampwidth) as player:
             if args.seq:
                 rx_data, elapsed, seq_stats = receive_stream_seq(
@@ -379,7 +519,15 @@ def main() -> None:
         rx_data, elapsed = receive_stream(args.port, args.baud, len(padded_tx))
 
     if out_path is not None:
-        save_output(out_path, bytes(rx_data[:orig_len]), wav_params)
+        if amr_mode:
+            amr_wav_params = SimpleNamespace(
+                nchannels=AMR_CHANNELS,
+                sampwidth=AMR_SAMPWIDTH,
+                framerate=AMR_SAMPLE_RATE,
+            )
+            save_output(out_path, decoded_pcm, amr_wav_params)
+        else:
+            save_output(out_path, bytes(rx_data[:orig_len]), wav_params)
 
     print_benchmarks(rx_data, padded_tx, elapsed, out_path=out_path, seq_stats=seq_stats)
 
